@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""每卡 H2D / D2H。默认自动认 PCIe 代数套通过线。
+"""每卡 H2D / D2H：CPU 内存 ↔ GPU 显存（走 PCIe）。默认自动认 PCIe 代数套通过线。
 
   python3 03_gpu_copy.py
 """

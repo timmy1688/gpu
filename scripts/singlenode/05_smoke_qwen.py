@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """冒烟：Qwen2.5-0.5B，多卡 DDP。只判定能否跑通。
 
-  torchrun --standalone --nproc_per_node=8 scripts/05_smoke_qwen.py
+  torchrun --standalone --nproc_per_node=8 scripts/singlenode/05_smoke_qwen.py
 
 无网时用内置 config 随机初始化（冒烟不依赖权重）。
 """

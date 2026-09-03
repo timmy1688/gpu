@@ -42,7 +42,7 @@ def detect_profile(name: str) -> tuple[str, dict]:
     return "generic(auto)", {"model": name, "peak": 0.0, "pass": 0.0}
 
 
-def bench_one(rank: int, q: mp.Queue) -> None:
+def bench_one(rank: int, q: mp.Queue, seconds: Optional[float]) -> None:
     torch.cuda.set_device(rank)
     a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
@@ -50,10 +50,19 @@ def bench_one(rank: int, q: mp.Queue) -> None:
         torch.mm(a, b)
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    for _ in range(ITERS):
-        torch.mm(a, b)
-    torch.cuda.synchronize()
-    dt = (time.perf_counter() - t0) / ITERS
+    if seconds and seconds > 0:
+        n = 0
+        while time.perf_counter() - t0 < seconds:
+            torch.mm(a, b)
+            n += 1
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        dt = elapsed / max(n, 1)
+    else:
+        for _ in range(ITERS):
+            torch.mm(a, b)
+        torch.cuda.synchronize()
+        dt = (time.perf_counter() - t0) / ITERS
     tflops = 2 * M * N * K / dt / 1e12
     q.put((rank, tflops, dt * 1e3))
 
@@ -73,6 +82,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.15,
         help="单卡低于均值该比例则告警，默认 15%",
+    )
+    p.add_argument(
+        "--seconds",
+        type=float,
+        default=None,
+        help="持续满载秒数（soak）。默认仍按固定 50 次迭代，不进 run_all",
     )
     return p.parse_args()
 
@@ -102,11 +117,14 @@ def main() -> None:
         f"GPU Burn  BF16 GEMM  {M}x{N}x{K}  "
         f"profile={label}  gpus={n}  name={name0}"
     )
-    print(f"peak={cfg['peak']:g}  pass_line={cfg['pass']:g}  TFLOPS")
+    if args.seconds:
+        print(f"peak={cfg['peak']:g}  pass_line={cfg['pass']:g}  TFLOPS  soak={args.seconds:g}s")
+    else:
+        print(f"peak={cfg['peak']:g}  pass_line={cfg['pass']:g}  TFLOPS")
 
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    ps = [ctx.Process(target=bench_one, args=(i, q)) for i in range(n)]
+    ps = [ctx.Process(target=bench_one, args=(i, q, args.seconds)) for i in range(n)]
     for p in ps:
         p.start()
     rows = sorted(q.get() for _ in range(n))

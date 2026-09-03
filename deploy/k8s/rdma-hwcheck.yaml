@@ -1,0 +1,56 @@
+# RDMA 硬件检查（模块 7）：DaemonSet，每个节点各跑一遍。
+#
+# 用 DaemonSet 的理由：硬件检查要覆盖每一台参与训练的机器，DaemonSet 天然「每节点
+# 一个 Pod」。检查跑完后 sleep 住（而不是退出），这样 Pod 保持 Running、不进
+# CrashLoop，随时能 kubectl logs 看结果。看完记得 kubectl delete。
+#
+#   kubectl apply -f deploy/k8s/rdma-hwcheck.yaml
+#   kubectl logs -l app=rdma-hwcheck --prefix --tail=-1   # 各节点结果
+#   kubectl delete -f deploy/k8s/rdma-hwcheck.yaml        # 看完清理
+#
+# 只想在部分节点跑：给节点打标签再用 nodeSelector 过滤。
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: rdma-hwcheck
+  labels:
+    app: rdma-hwcheck
+spec:
+  selector:
+    matchLabels:
+      app: rdma-hwcheck
+  template:
+    metadata:
+      labels:
+        app: rdma-hwcheck
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # 只在 GPU 节点跑；GPU Operator 会给节点打这个标签
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      # 让检查 Pod 也能调度到有污点的 GPU 节点上
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: hwcheck
+          image: your-registry/gpu-acceptance-test:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          command:
+            - bash
+            - -lc
+            - |
+              echo "===== $(hostname) ====="
+              python3 scripts/multinode/07_rdma_hwcheck.py || true
+              echo "===== 检查完成，Pod 保持存活，看完请 kubectl delete ====="
+              sleep infinity
+          volumeMounts:
+            - name: ib
+              mountPath: /sys/class/infiniband
+              readOnly: true
+      volumes:
+        - name: ib
+          hostPath:
+            path: /sys/class/infiniband

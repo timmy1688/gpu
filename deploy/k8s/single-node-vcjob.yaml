@@ -1,0 +1,55 @@
+# 单机验收（模块 1-6）：Volcano Job，单 Pod 独占一台 8 卡机器。
+#
+# 用 Volcano 而非原生 Job 的理由：gang 调度（minAvailable）保证要么整台机器的资源
+# 都到位再起，要么不起，避免占着半台机器空等。
+#
+# 前提：
+#   - 集群装了 GPU Operator（提供 nvidia.com/gpu 资源和驱动）
+#   - 装了 Volcano（schedulerName: volcano）
+#   - 把下面的 image 换成你的镜像仓库地址
+#
+#   kubectl apply -f deploy/k8s/single-node-vcjob.yaml
+#   kubectl logs -f pod/gpu-single-node-test-runner-0    # 看结论
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: gpu-single-node-test
+spec:
+  minAvailable: 1
+  schedulerName: volcano
+  queue: default
+  # 任一容器非 0 退出就判整个 job 失败，好让 PASS/FAIL 直接反映到 job 状态
+  policies:
+    - event: PodFailed
+      action: TerminateJob
+  tasks:
+    - name: runner
+      replicas: 1
+      template:
+        metadata:
+          labels:
+            app: gpu-single-node-test
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: main
+              image: your-registry/gpu-acceptance-test:latest
+              imagePullPolicy: IfNotPresent
+              command: ["bash", "scripts/singlenode/run_all.sh"]
+              env:
+                - name: NPROC
+                  value: "8"
+                - name: SEQ
+                  value: "1024"
+              resources:
+                limits:
+                  nvidia.com/gpu: 8
+              # NCCL 卡间通信要足够大的 /dev/shm，默认 64MB 会让多卡测试失败
+              volumeMounts:
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 16Gi

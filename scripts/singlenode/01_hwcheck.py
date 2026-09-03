@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import re
@@ -123,6 +124,20 @@ def short_name(name: str) -> str:
     return name
 
 
+def is_na(text: str) -> bool:
+    t = (text or "").strip().upper()
+    return t in {"", "N/A", "[N/A]", "NONE", "NOT SUPPORTED", "[NOT SUPPORTED]"}
+
+
+def write_json(path: str, payload: dict) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+
 def detect_profile(names: list[str], mem_texts: list[str]) -> tuple[str, dict]:
     if not names:
         return "a800(fallback)", dict(PROFILES["a800"])
@@ -194,6 +209,8 @@ def parse_args() -> argparse.Namespace:
     g.add_argument("--no-require-nvlink", dest="require_nvlink", action="store_false")
     p.add_argument("--pcie-check", choices=["max", "current", "both"], default="max")
     p.add_argument("--strict-xid", action="store_true")
+    p.add_argument("--json", dest="json_path", default=None,
+                   help="把检查结果写成 JSON（机器可读，便于对节点）")
     p.add_argument("--verbose", "-v", action="store_true", help="打印完整拓扑矩阵")
     args = p.parse_args()
 
@@ -262,7 +279,7 @@ def print_box(title: str, lines: list[str], width: int = 78) -> None:
 
 
 def print_checklist(items: list[Item], width: int = 78) -> None:
-    name_w, st_w = 12, 8
+    name_w, st_w = 14, 8
     detail_w = max(20, width - name_w - st_w - 6)
     print(f"  {pad_disp('检查项', name_w)} {pad_disp('状态', st_w)} 说明")
     print(f"  {'-' * name_w} {'-' * st_w} {'-' * detail_w}")
@@ -272,6 +289,206 @@ def print_checklist(items: list[Item], width: int = 78) -> None:
         print(f"  {pad_disp(it.name, name_w)} {pad_disp(tag, st_w)} {chunks[0]}")
         for chunk in chunks[1:]:
             print(f"  {pad_disp('', name_w)} {pad_disp('', st_w)} {chunk}")
+
+
+def dump_hwcheck_json(
+    path: Optional[str],
+    args: argparse.Namespace,
+    report: Report,
+    verdict: str,
+    rc: int,
+    extra: Optional[dict] = None,
+) -> None:
+    if not path:
+        return
+    payload = {
+        "module": "01_hwcheck",
+        "host": socket.gethostname(),
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "profile": getattr(args, "detected", ""),
+        "items": [{"name": it.name, "status": it.status, "detail": it.detail} for it in report.items],
+        "counts": report.counts(),
+        "verdict": verdict,
+        "exit_code": rc,
+    }
+    if extra:
+        payload.update(extra)
+    write_json(path, payload)
+
+
+def check_ecc(report: Report, n: int) -> None:
+    """数据中心卡看 ECC；消费卡字段常是 N/A，SKIP。"""
+    mode_f = pick_field("ecc.mode.current")
+    unc_f = pick_field(
+        "ecc.errors.uncorrected.volatile.total",
+        "ecc.errors.uncorrected.aggregate.total",
+    )
+    unc_agg_f = pick_field("ecc.errors.uncorrected.aggregate.total")
+    if mode_f is None and unc_f is None:
+        report.add("ECC", "SKIP", "驱动不报 ECC 字段")
+        return
+
+    modes = query_gpu_one(mode_f) if mode_f else []
+    if modes and all(is_na(x) for x in modes):
+        report.add("ECC", "SKIP", "字段为 N/A（消费卡无 ECC，符合预期）")
+        return
+
+    disabled = [str(i) for i, m in enumerate(modes) if m and not is_na(m) and "enabled" not in m.lower()]
+    if disabled:
+        report.add("ECC", "FAIL", f"未开启: GPU[{','.join(disabled)}]")
+        return
+    if modes and any(not is_na(m) for m in modes):
+        report.add("ECC", "OK", "均已开启")
+    else:
+        report.add("ECC", "SKIP", "读不到 ECC 模式")
+
+    unc_vals: list[tuple[int, float]] = []
+    for field in (unc_f, unc_agg_f):
+        if not field:
+            continue
+        for i, raw in enumerate(query_gpu_one(field)):
+            if is_na(raw):
+                continue
+            num = parse_num(raw)
+            if num is not None and num > 0:
+                unc_vals.append((i, num))
+        if field == unc_f:
+            break
+    if unc_vals:
+        detail = ",".join(f"GPU{i}={v:g}" for i, v in unc_vals)
+        report.add("不可纠正ECC", "FAIL", f"不可纠正错误 >0：{detail}")
+    elif unc_f:
+        report.add("不可纠正ECC", "OK", "均为 0")
+    else:
+        report.add("不可纠正ECC", "SKIP", "字段不可用")
+
+
+def check_retired_remap(report: Report) -> None:
+    pending_f = pick_field("retired_pages.pending", "retired_pages.pendingcount")
+    dbe_f = pick_field("retired_pages.double_bit.retire_count", "retired_pages.dbe")
+    sbe_f = pick_field("retired_pages.single_bit.retire_count", "retired_pages.sbe")
+    fail_f = pick_field("remapped_rows.failure")
+    uncorr_f = pick_field("remapped_rows.uncorrectable")
+    pend_row_f = pick_field("remapped_rows.pending")
+
+    if not any((pending_f, dbe_f, sbe_f, fail_f, uncorr_f)):
+        report.add("退休页/重映射", "SKIP", "驱动不报 retired/remap 字段")
+        return
+
+    def nums(field: Optional[str]) -> list[tuple[int, float]]:
+        if not field:
+            return []
+        out = []
+        for i, raw in enumerate(query_gpu_one(field)):
+            if is_na(raw):
+                continue
+            # Yes/No
+            if raw.strip().lower() in ("yes", "true"):
+                out.append((i, 1.0))
+                continue
+            if raw.strip().lower() in ("no", "false"):
+                continue
+            num = parse_num(raw)
+            if num is not None and num > 0:
+                out.append((i, num))
+        return out
+
+    pending = nums(pending_f)
+    if pending:
+        report.add("退休页", "FAIL", "有待退休页: " + ",".join(f"GPU{i}={v:g}" for i, v in pending))
+    else:
+        retired = nums(dbe_f) + nums(sbe_f)
+        if retired:
+            report.add("退休页", "WARN", "已有退休页: " + ",".join(f"GPU{i}={v:g}" for i, v in retired))
+        elif pending_f or dbe_f or sbe_f:
+            samples = query_gpu_one(pending_f or dbe_f or sbe_f)
+            if samples and all(is_na(x) for x in samples):
+                report.add("退休页", "SKIP", "字段为 N/A")
+            else:
+                report.add("退休页", "OK", "无待退休页")
+        else:
+            report.add("退休页", "SKIP", "字段不可用")
+
+    fails = nums(fail_f)
+    if fails:
+        report.add("行重映射", "FAIL", "remap failure: " + ",".join(f"GPU{i}" for i, _ in fails))
+    else:
+        leftover = nums(uncorr_f) + nums(pend_row_f)
+        if leftover:
+            report.add("行重映射", "WARN", "有不可纠正/待处理行: " + ",".join(f"GPU{i}={v:g}" for i, v in leftover))
+        elif fail_f or uncorr_f:
+            samples = query_gpu_one(fail_f or uncorr_f)
+            if samples and all(is_na(x) for x in samples):
+                report.add("行重映射", "SKIP", "字段为 N/A")
+            else:
+                report.add("行重映射", "OK", "无 remap failure")
+        else:
+            report.add("行重映射", "SKIP", "字段不可用")
+
+
+def check_persistence(report: Report) -> None:
+    field = pick_field("persistence_mode")
+    if not field:
+        report.add("Persistence", "SKIP", "字段不可用")
+        return
+    vals = query_gpu_one(field)
+    if not vals or all(is_na(x) for x in vals):
+        report.add("Persistence", "SKIP", "容器里常查不到，跳过即可")
+        return
+    off = [str(i) for i, v in enumerate(vals) if v and "enabled" not in v.lower()]
+    if off:
+        report.add("Persistence", "WARN", f"未开启 GPU[{','.join(off)}]（不挡验收）")
+    else:
+        report.add("Persistence", "OK", "均已开启")
+
+
+def check_clocks(report: Report) -> dict[str, list[str]]:
+    """只报告时钟和降频原因，空闲降时钟不判失败。"""
+    cur_f = pick_field("clocks.current.sm", "clocks.sm")
+    max_f = pick_field("clocks.max.sm")
+    thr_f = pick_field("clocks_throttle_reasons.active")
+    extra: dict[str, list[str]] = {"sm_clock": [], "throttle": []}
+    if cur_f is None and max_f is None:
+        report.add("SM时钟", "SKIP", "字段不可用")
+        return extra
+
+    curs = query_gpu_one(cur_f) if cur_f else []
+    maxs = query_gpu_one(max_f) if max_f else []
+    n = max(len(curs), len(maxs))
+    parts = []
+    for i in range(n):
+        c = curs[i] if i < len(curs) else "-"
+        m = maxs[i] if i < len(maxs) else "-"
+        parts.append(f"{i}:{c}/{m}")
+        extra["sm_clock"].append(f"{c}/{m}")
+    report.add("SM时钟", "OK", "当前/最大 " + " ".join(parts) + "（空闲降时钟正常）")
+
+    if not thr_f:
+        return extra
+    thrs = query_gpu_one(thr_f)
+    extra["throttle"] = thrs
+    hot = []
+    for i, raw in enumerate(thrs):
+        low = raw.lower()
+        if any(k in low for k in ("hwslowdown", "hwthermal", "swthermal", "hwpowerbrake")):
+            if "not active" not in low:
+                hot.append(f"GPU{i}:{raw[:40]}")
+    if hot:
+        report.add("降频原因", "WARN", "存在硬件/热/功耗刹车: " + ";".join(hot))
+    else:
+        report.add("降频原因", "OK", "无硬件/热降频（空闲 GpuIdle 忽略）")
+    return extra
+
+
+def collect_fingerprint() -> dict[str, object]:
+    vbios = query_gpu_one("vbios_version")
+    uuids = query_gpu_one("uuid")
+    drv = query_gpu_one("driver_version")
+    return {
+        "driver": drv[0] if drv else "",
+        "vbios": vbios,
+        "uuids": uuids,
+    }
 
 
 def topo_summary(topo_text: str) -> tuple[bool, str]:
@@ -340,6 +557,7 @@ def main() -> int:
         print()
         print_checklist(report.items, width)
         print_box("结论", ["HWCHECK FAIL"], width)
+        dump_hwcheck_json(args.json_path, args, report, "HWCHECK FAIL", 1)
         return 1
     report.add("驱动", "OK", f"nvidia-smi 可用，驱动 {drv_s}")
 
@@ -362,6 +580,7 @@ def main() -> int:
         print()
         print_checklist(report.items, width)
         print_box("结论", ["HWCHECK FAIL"], width)
+        dump_hwcheck_json(args.json_path, args, report, "HWCHECK FAIL", 1)
         return 1
 
     gpus: list[dict[str, str]] = []
@@ -555,6 +774,18 @@ def main() -> int:
             else:
                 report.add("Xid", "WARN", f"有记录未分类；末条: {sample}")
 
+    check_ecc(report, n)
+    check_retired_remap(report)
+    check_persistence(report)
+    clock_extra = check_clocks(report)
+    fingerprint = collect_fingerprint()
+    vbios_set = sorted({v for v in fingerprint["vbios"] if v and not is_na(v)})
+    if vbios_set:
+        report.add("版本指纹", "OK",
+                   f"驱动 {fingerprint['driver'] or drv_s}；VBIOS {','.join(vbios_set)}")
+    else:
+        report.add("版本指纹", "OK", f"驱动 {fingerprint['driver'] or drv_s}（无 VBIOS）")
+
     # ----- checklist + verdict -----
     print()
     print("  检查结果")
@@ -562,12 +793,14 @@ def main() -> int:
 
     cnt = report.counts()
     print()
+    json_extra = {"fingerprint": fingerprint, "clocks": clock_extra}
     if cnt["FAIL"]:
         verdict = "HWCHECK FAIL"
         extra = [f"统计  OK={cnt['OK']}  FAIL={cnt['FAIL']}  WARN={cnt['WARN']}  SKIP={cnt['SKIP']}"]
         fails = [it for it in report.items if it.status == "FAIL"]
         extra.append("失败项: " + "；".join(f"{it.name}({it.detail})" for it in fails))
         print_box("结论", [verdict] + extra, width)
+        dump_hwcheck_json(args.json_path, args, report, verdict, 1, json_extra)
         return 1
     if cnt["WARN"]:
         verdict = "HWCHECK PASS（有 WARN，不挡验收）"
@@ -582,6 +815,7 @@ def main() -> int:
         width,
     )
     print()
+    dump_hwcheck_json(args.json_path, args, report, verdict, 0, json_extra)
     return 0
 
 

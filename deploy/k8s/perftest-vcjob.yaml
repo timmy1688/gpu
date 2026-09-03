@@ -1,0 +1,97 @@
+# RDMA 裸带宽（模块 8）：Volcano Job，两个 task，一个 server 一个 client。
+#
+# ib_write_bw 是 server/client 一对一模型，不是 SPMD，所以不套 pytorch 插件，
+# 改用 svc 插件——它建 headless service 并把各 task 的主机名注入环境变量
+# VC_SERVER_HOSTS，client 靠它找到 server。
+#
+# gang 调度 minAvailable=2 保证两端同时就绪；anti-affinity 把两端分到不同节点，
+# 否则测的是同机自环，没有意义。
+#
+#   kubectl apply -f deploy/k8s/perftest-vcjob.yaml
+#   kubectl logs -f pod/rdma-perftest-client-0     # 判定看 client 端
+#
+# hostNetwork 下若 VC_SERVER_HOSTS 的主机名解析不了，把 client 命令里的
+# --peer 换成 server 所在节点的 IP 即可。
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: rdma-perftest
+spec:
+  minAvailable: 2
+  schedulerName: volcano
+  queue: default
+  plugins:
+    svc: []          # 建 headless service，注入 VC_<TASK>_HOSTS
+  policies:
+    - event: PodFailed
+      action: TerminateJob
+  tasks:
+    - name: server
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: Never
+          hostNetwork: true
+          dnsPolicy: ClusterFirstWithHostNet
+          affinity:
+            podAntiAffinity:              # server 和 client 分到不同节点
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      volcano.sh/job-name: rdma-perftest
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: main
+              image: your-registry/gpu-acceptance-test:latest
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              command:
+                - bash
+                - -lc
+                - "python3 scripts/multinode/08_ib_bw.py --role server"
+              volumeMounts:
+                - name: ib
+                  mountPath: /sys/class/infiniband
+                  readOnly: true
+          volumes:
+            - name: ib
+              hostPath:
+                path: /sys/class/infiniband
+    - name: client
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: Never
+          hostNetwork: true
+          dnsPolicy: ClusterFirstWithHostNet
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      volcano.sh/job-name: rdma-perftest
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: main
+              image: your-registry/gpu-acceptance-test:latest
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              command:
+                - bash
+                - -lc
+                - |
+                  # 等 server 起来；VC_SERVER_HOSTS 由 svc 插件注入
+                  PEER="${VC_SERVER_HOSTS%%,*}"
+                  echo "server 主机: $PEER"
+                  sleep 8
+                  python3 scripts/multinode/08_ib_bw.py --role client --peer "$PEER"
+              volumeMounts:
+                - name: ib
+                  mountPath: /sys/class/infiniband
+                  readOnly: true
+          volumes:
+            - name: ib
+              hostPath:
+                path: /sys/class/infiniband

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """多卡 AllReduce（PyTorch/NCCL）。自动认卡：A800≥130，5090≥5。
 
-  python3 scripts/04_allreduce.py
-  python3 scripts/04_allreduce.py --pass-busbw 5
+  python3 scripts/singlenode/04_allreduce.py
+  python3 scripts/singlenode/04_allreduce.py --pass-busbw 5
 """
 from __future__ import annotations
 

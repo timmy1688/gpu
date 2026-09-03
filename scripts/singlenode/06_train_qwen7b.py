@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """真实吞吐：Qwen2.5-7B，多卡 FSDP。自动认卡型套通过线。
 
-  torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
+  torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwen7b.py
 
 TFLOP/s/GPU = 6N * 全局 tokens/s / n_gpu / 1e12
 A800：peak 312 / ≥100；5090：peak 210 / ≥70

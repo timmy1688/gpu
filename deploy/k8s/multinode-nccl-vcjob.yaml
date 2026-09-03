@@ -1,0 +1,128 @@
+# 多机 NCCL AllReduce（模块 9）：Volcano Job + pytorch 插件。
+#
+# 例子是 2 节点 × 8 卡 = 16 卡。改节点数就调 worker.replicas 和 minAvailable。
+#
+# pytorch 插件做的事：
+#   - 自动注入 MASTER_ADDR / MASTER_PORT / WORLD_SIZE / RANK
+#   - 强制打开 svc 插件（建 headless service 供 master 寻址）
+#   - 给 worker 加 init 容器等 master 先就绪
+#
+# 关键陷阱：插件注入的 WORLD_SIZE = 节点数、RANK = 节点序号，这和 torchrun 的
+# 语义（WORLD_SIZE=全局进程数）不同。所以容器里不能让脚本直接读这两个变量，
+# 而是用它们喂给 torchrun，再由 torchrun 生成脚本要读的正确全局变量。
+# 另外：本 job 只能有 master + worker 两种 task，多加别的 task 会让 WORLD_SIZE
+# 算错（Volcano issue #4166）。
+#
+# RDMA 走 hostNetwork + privileged（本方案选定方式）。
+# 前提：宿主机已 modprobe nvidia_peermem；集群装了 GPU Operator 和 Volcano。
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: gpu-multinode-nccl
+spec:
+  minAvailable: 2          # = master(1) + worker(1)，gang 调度：凑不齐不起
+  schedulerName: volcano
+  queue: default
+  plugins:
+    pytorch:
+      - "--master=master"
+      - "--worker=worker"
+      - "--port=29500"
+      - "--wait-master-enabled=true"   # worker 等 master 起来再启，避免建连超时
+      - "--wait-master-timeout=600"
+  policies:
+    - event: PodFailed
+      action: TerminateJob
+  tasks:
+    - name: master
+      replicas: 1
+      template:
+        spec:
+          restartPolicy: Never
+          hostNetwork: true
+          dnsPolicy: ClusterFirstWithHostNet   # hostNetwork 下仍能解析集群 DNS
+          containers:
+            - name: main
+              image: your-registry/gpu-acceptance-test:latest
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true               # 放开 RDMA 设备访问
+              command:
+                - bash
+                - -lc
+                - |
+                  set -e
+                  torchrun \
+                    --nnodes="$WORLD_SIZE" --node_rank="$RANK" \
+                    --nproc_per_node=8 \
+                    --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT" \
+                    scripts/multinode/09_nccl_multinode.py
+              env:
+                - name: NCCL_DEBUG
+                  value: "INFO"
+                # 网卡自动识别不对时再显式指定，例：mlx5_0,mlx5_1
+                # - name: NCCL_IB_HCA
+                #   value: "mlx5_0"
+                # RoCE 环境按模块 7 查到的 GID index 填
+                # - name: NCCL_IB_GID_INDEX
+                #   value: "3"
+              resources:
+                limits:
+                  nvidia.com/gpu: 8
+              volumeMounts:
+                - name: dshm
+                  mountPath: /dev/shm
+                - name: ib
+                  mountPath: /sys/class/infiniband
+                  readOnly: true
+          volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 16Gi
+            - name: ib
+              hostPath:
+                path: /sys/class/infiniband
+    - name: worker
+      replicas: 1            # 想加节点就加这个数，并同步改 minAvailable
+      template:
+        spec:
+          restartPolicy: Never
+          hostNetwork: true
+          dnsPolicy: ClusterFirstWithHostNet
+          containers:
+            - name: main
+              image: your-registry/gpu-acceptance-test:latest
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              command:
+                - bash
+                - -lc
+                - |
+                  set -e
+                  torchrun \
+                    --nnodes="$WORLD_SIZE" --node_rank="$RANK" \
+                    --nproc_per_node=8 \
+                    --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT" \
+                    scripts/multinode/09_nccl_multinode.py
+              env:
+                - name: NCCL_DEBUG
+                  value: "INFO"
+              resources:
+                limits:
+                  nvidia.com/gpu: 8
+              volumeMounts:
+                - name: dshm
+                  mountPath: /dev/shm
+                - name: ib
+                  mountPath: /sys/class/infiniband
+                  readOnly: true
+          volumes:
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 16Gi
+            - name: ib
+              hostPath:
+                path: /sys/class/infiniband

@@ -26,7 +26,7 @@
 ### 两个全文通用的约定
 
 1. A800 和 5090 的指标全文**分开列**，各看各的那一列、那张表，不要串着用。两种卡规格差很远，同一把尺子量不了。
-2. 六个测试在文中一律叫「**模块 1 ～ 模块 6**」，编号和 `scripts/` 里的文件名前缀一一对应。
+2. 六个测试在文中一律叫「**模块 1 ～ 模块 6**」，编号和 `scripts/singlenode/` 里的文件名前缀一一对应。
 
 ---
 
@@ -79,12 +79,12 @@ nvidia-smi --gpu-reset
 
 | 模块 | 测什么 | A800 及格线 | 5090 及格线 | 命令 |
 |:-:|--------|------------|------------|------|
-| 1 | 硬件对不对 | 检查项全过 | 检查项全过 | `python3 scripts/01_hwcheck.py` |
-| 2 | 单卡算得快不快 | ≥260 TFLOPS | ≥175 TFLOPS | `python3 scripts/02_gpu_burn.py` |
-| 3 | 内存到显存搬得快不快 | ≥20 GB/s | ≥45 GB/s | `python3 scripts/03_gpu_copy.py` |
-| 4 | 卡和卡之间通信快不快 | ≥130 GB/s | ≥5 GB/s | `python3 scripts/04_allreduce.py` |
-| 5 | 小模型能不能跑通 | 50 步跑完不报错 | 50 步跑完不报错 | `torchrun --standalone --nproc_per_node=8 scripts/05_smoke_qwen.py` |
-| 6 | 真训练有多快 | ≥100 TFLOP/s/GPU | ≥70 TFLOP/s/GPU | `torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py` |
+| 1 | 硬件对不对 | 检查项全过 | 检查项全过 | `python3 scripts/singlenode/01_hwcheck.py` |
+| 2 | 单卡算得快不快 | ≥260 TFLOPS | ≥175 TFLOPS | `python3 scripts/singlenode/02_gpu_burn.py` |
+| 3 | CPU 内存到显存搬得快不快 | ≥20 GB/s | ≥45 GB/s | `python3 scripts/singlenode/03_gpu_copy.py` |
+| 4 | 卡和卡之间通信快不快 | ≥130 GB/s | ≥5 GB/s | `python3 scripts/singlenode/04_allreduce.py` |
+| 5 | 小模型能不能跑通 | 50 步跑完不报错 | 50 步跑完不报错 | `torchrun --standalone --nproc_per_node=8 scripts/singlenode/05_smoke_qwen.py` |
+| 6 | 真训练有多快 | ≥100 TFLOP/s/GPU | ≥70 TFLOP/s/GPU | `torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwen7b.py` |
 
 **结果看最后一行就行。** 每个脚本跑完都会打印一行结论（`PASS` / `FAIL`，模块 1 是 `HWCHECK PASS`，模块 5 是 `SMOKE PASS`），中间的过程输出不用逐行看。
 
@@ -95,17 +95,17 @@ nvidia-smi --gpu-reset
 ### 1.3 一键全跑
 
 ```bash
-bash scripts/run_all.sh
+bash scripts/singlenode/run_all.sh
 ```
 
 不是标准 8 卡机器时加环境变量：
 
 ```bash
 # 只有 4 张卡
-NPROC=4 HWCHECK_ARGS='--expect-gpus 4' bash scripts/run_all.sh
+NPROC=4 HWCHECK_ARGS='--expect-gpus 4' bash scripts/singlenode/run_all.sh
 
 # 5090（显存小，序列长度调短）
-SEQ=512 bash scripts/run_all.sh
+SEQ=512 bash scripts/singlenode/run_all.sh
 ```
 
 ### 1.4 两个新手最容易踩的坑
@@ -114,11 +114,11 @@ SEQ=512 bash scripts/run_all.sh
 
 ```bash
 # 错误
-python3 scripts/05_smoke_qwen.py
+python3 scripts/singlenode/05_smoke_qwen.py
 # 报错：environment variable RANK expected, but not set
 
 # 正确
-torchrun --standalone --nproc_per_node=8 scripts/05_smoke_qwen.py
+torchrun --standalone --nproc_per_node=8 scripts/singlenode/05_smoke_qwen.py
 ```
 
 因为这两个测试要同时启动 8 个进程（每张卡一个）互相配合。`python` 只会启动 1 个，进程之间找不到队友就报错。`torchrun` 是 PyTorch 专门用来拉起多进程的工具，`--nproc_per_node=8` 就是「起 8 个进程」。
@@ -225,7 +225,7 @@ CPU 内存  ----- PCIe ----->  GPU 显存  ----- NVLink ----->  另一张 GPU �
 
 | 词 | 意思 |
 |----|------|
-| **H2D / D2H** | Host to Device / Device to Host，即「内存→显存」和「显存→内存」 |
+| **H2D / D2H** | Host to Device / Device to Host：主机这边的 **CPU 内存** 和 **GPU 显存** 之间来回拷，走 PCIe。不是 GPU 自己内部搬，也不是卡和卡之间搬 |
 | **TFLOPS** | 每秒能做多少万亿次浮点运算，衡量算力。数字越大越能算 |
 | **GB/s** | 每秒搬多少 GB 数据，衡量带宽。数字越大越能搬 |
 | **BF16** | 一种 16 位小数格式，训练常用。比 32 位省显存、算得快 |
@@ -303,7 +303,9 @@ A800 先记住三个理想值：算力 **312 TFLOPS**、PCIe 单向约 **32 GB/s
 
 脚本还会打印每张卡的数字。**如果某张卡比平均值低 15% 以上，会报 WARN**——8 张卡型号一样，就该跑出差不多的数。某一张明显慢，通常是它在降频、撞了功耗墙，或者散热不好。
 
-### 3.2 内存↔显存带宽：32 是怎么算出来的
+### 3.2 CPU 内存↔显存带宽：32 是怎么算出来的
+
+模块 3 测的就是第 2.1 节那条「仓库到车间」的路：**主机上的 CPU 内存**（Host）和 **GPU 显存**（Device）之间走 PCIe 拷贝。不是 GPU 片内，也不是卡和卡之间。
 
 这个数不是抄规格书，是自己按 PCIe 规格推的。A800 的主机接口是 **PCIe 4.0 × 16 lane**，PCIe 4.0 每条 lane 单向约 2 GB/s：
 
@@ -319,7 +321,7 @@ A800 先记住三个理想值：算力 **312 TFLOPS**、PCIe 单向约 **32 GB/s
 
 1. 热身 5 次，正式拷 20 次
 2. 等 GPU 同步完，算一次平均秒数
-3. `带宽 = 1GB ÷ 平均秒数`，「内存→显存」和「显存→内存」各算一次
+3. `带宽 = 1GB ÷ 平均秒数`，「CPU 内存→显存」（H2D）和「显存→CPU 内存」（D2H）各算一次
 
 **及格线取理论值的六到七成**：A800 取 **20**（32 的约 63%），5090 取 **45**（63 的约 71%）。协议包头、CPU 内存本身的速度都会吃掉一截。A800 健康机器常见 22～26 GB/s。
 
@@ -441,7 +443,7 @@ nvidia-smi topo -p2p r
 
 | | 拿什么对照 | 实际值怎么来 |
 |--|-----------|--------------|
-| 硬件检查 | 采购合同 / 规格：几张卡、多大显存、PCIe 多宽、有没有 NVLink | `nvidia-smi` 查到什么就是什么 |
+| 硬件检查 | 采购合同 / 规格：几张卡、多大显存、PCIe 多宽、有没有 NVLink；另外看 ECC、退休页、remap、Xid（完整项见 4.1） | `nvidia-smi` 查到什么就是什么 |
 | 冒烟 | 只要求「能跑通」 | 0.5B 模型跑 50 步，看能不能跑完、loss 是不是正常数、有没有 OOM 或通信超时 |
 
 **冒烟为什么用 0.5B？** 因为它小到几乎不会 OOM，又能真正把 8 卡通信链路拉起来。它的作用是「先确认软件栈通了」，好让后面 7B 出问题时，你知道不是环境问题。
@@ -469,7 +471,7 @@ nvidia-smi topo -p2p r
 **显存不够怎么办？** 把序列长度调短（脚本支持 `SEQ` 环境变量）：
 
 ```bash
-SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
+SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwen7b.py
 ```
 
 5090（32G 显存）建议 512 或 1024，A800（80G）可以用 2048。**改了要在报告里写明**，否则数字之间没法比。
@@ -480,22 +482,30 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
 
 ### 4.1 硬件检查 · `01_hwcheck.py`
 
-检查这些项，默认按 A800 的规格量，也会自动认出 5090 等：
+检查这些项，默认按 A800 的规格量，也会自动认出 5090。主案例就是这两种卡。
 
-| 检查项 | A800 默认要求 | 怎么改 |
-|--------|--------------|--------|
-| 卡数 | 8 张 | `--expect-gpus N` |
-| 型号 / 显存 | A800 / 80G | `--profile rtx5090` 等 |
-| PCIe | Gen4 以上 × 16 条（看 max） | 空闲时 current 掉到 Gen1 只 WARN |
-| NVLink | 必须有 | 5090 不要求 |
-| Xid 错误 | 只有偏硬件的才算 FAIL | `--strict-xid` 让所有 Xid 都 FAIL |
+| 检查项 | A800 | 5090 | 判定 |
+|--------|------|------|------|
+| 卡数 / 型号 / 显存 | 8 张 / A800 / 80G | 8 张 / 5090 / 32G | 对不上 → FAIL |
+| PCIe | Gen4 × 16（看 max） | Gen5 × 16（看 max） | max 不够 → FAIL；空闲降到 Gen1 只 WARN |
+| NVLink | 必须有 | 不要求 | A800 没有 → FAIL |
+| Xid | 偏硬件（48/79 等）→ FAIL；进程类（31/13）→ WARN | 同左 | `--strict-xid` 让所有 Xid 都 FAIL |
+| ECC | 应开启；不可纠正错误 >0 → FAIL | 字段 N/A → SKIP（消费卡无 ECC） | |
+| 退休页 | 有待退休页 → FAIL；已有退休页 → WARN | 字段 N/A → SKIP | |
+| 行重映射 | remap failure → FAIL | 字段 N/A → SKIP | |
+| Persistence Mode | 未开 → WARN，不挡验收 | 同左；容器里常查不到 → SKIP | |
+| SM 时钟 / 降频原因 | 只报告当前/最大；空闲降时钟正常。出现硬件/热/功耗刹车 → WARN | 同左 | 默认不锁频 |
+| 版本指纹 | 记录驱动、VBIOS、UUID，不判 FAIL | 同左 | 写进 `--json`，方便对节点 |
 
 ```bash
 # 自动认卡，一般直接这样跑
-python3 scripts/01_hwcheck.py
+python3 scripts/singlenode/01_hwcheck.py
 
 # 强制按 A800、必须 8 张，缺卡就 FAIL
-python3 scripts/01_hwcheck.py --profile a800 --expect-gpus 8
+python3 scripts/singlenode/01_hwcheck.py --profile a800 --expect-gpus 8
+
+# 同时写出机器可读结果（跨节点比对驱动 / VBIOS 用）
+python3 scripts/singlenode/01_hwcheck.py --json /tmp/hwcheck.json
 ```
 
 跑其它测试时，可以另开一个窗口盯功耗和温度：
@@ -517,18 +527,21 @@ A800 满载功耗大约 350～400W。某张卡明显偏低，说明它没被打�
 | RTX 4090 | 约 165 | ≥130 |
 
 ```bash
-python3 scripts/02_gpu_burn.py
-python3 scripts/02_gpu_burn.py --profile a800   # 强制按 A800 量
+python3 scripts/singlenode/02_gpu_burn.py
+python3 scripts/singlenode/02_gpu_burn.py --profile a800   # 强制按 A800 量
+
+# 需要看是否掉频时再开（默认不跑，不进 run_all.sh）
+# python3 scripts/singlenode/02_gpu_burn.py --seconds 900
 ```
 
 输出会列出每张卡的 TFLOPS，以及 min / mean / max。看两件事：**最低那张过没过及格线**，以及**有没有 WARN 说某张卡不均衡**。
 
-### 4.3 内存↔显存 · `03_gpu_copy.py`
+### 4.3 CPU 内存↔显存 · `03_gpu_copy.py`
 
-「内存→显存」和「显存→内存」两个方向都要过线。
+测的是 **CPU 这边的主机内存** 和 **GPU 显存** 之间走 PCIe 拷得有多快（H2D / D2H），两个方向都要过线。不是 GPU 片内搬运，也不是卡和卡之间（那是模块 4）。
 
 ```bash
-python3 scripts/03_gpu_copy.py
+python3 scripts/singlenode/03_gpu_copy.py
 ```
 
 输出会按卡列出 H2D 和 D2H 两列，最后给一个 `worst`（所有卡、两个方向里最差的那个）。**判定就看 `worst` 过没过及格线**，同一行还会打印它相当于理论值的百分之几。
@@ -538,10 +551,10 @@ python3 scripts/03_gpu_copy.py
 尺子按互联方式走，A800 和 5090 完全不同，别混用。脚本自动判断。
 
 ```bash
-python3 scripts/04_allreduce.py
+python3 scripts/singlenode/04_allreduce.py
 
 # 手动指定及格线
-python3 scripts/04_allreduce.py --pass-busbw 5
+python3 scripts/singlenode/04_allreduce.py --pass-busbw 5
 ```
 
 数字远低于及格线时，先查拓扑：
@@ -556,7 +569,7 @@ nvidia-smi topo -p2p r   # P2P 是不是 CNS
 8 卡 DDP，喂假数据跑 50 步。只回答「能不能跑通」，不出算力数字。
 
 ```bash
-torchrun --standalone --nproc_per_node=8 scripts/05_smoke_qwen.py
+torchrun --standalone --nproc_per_node=8 scripts/singlenode/05_smoke_qwen.py
 ```
 
 **通过标准：** 50 步跑完 · loss 是正常数字（不是 NaN）· 没有 NCCL 超时 · 没有 OOM。
@@ -568,10 +581,10 @@ torchrun --standalone --nproc_per_node=8 scripts/05_smoke_qwen.py
 8 卡 FSDP + BF16，喂假数据。这是最终要写进报告的数字。
 
 ```bash
-torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
+torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwen7b.py
 
 # 显存紧张时调短序列
-SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
+SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwen7b.py
 ```
 
 **报告里要写清：** 模型、参数量、序列长度、每卡 batch、tokens/s、TFLOP/s/GPU、MFU。少写序列长度，数字就没法和别人比。
@@ -597,7 +610,7 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
 |------|--------|--------|----------|------|
 | 1 硬件检查 | 采购规格 | 全过 | | |
 | 2 单卡算力 Burn（TFLOPS） | 312 | ≥260 | | |
-| 3 内存↔显存 Copy（GB/s） | 约 32 | ≥20 | | |
+| 3 CPU 内存↔显存 Copy（GB/s） | 约 32 | ≥20 | | |
 | 4 卡间通信 AllReduce（BusBW GB/s） | NVLink 单向 200（双向 400） | ≥130 | | |
 | 5 冒烟 0.5B | 无 | 50 步跑通 | | |
 | 6 训练吞吐 7B（TFLOP/s/GPU） | 312 | ≥100 | | |
@@ -608,7 +621,7 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
 |------|--------|--------|----------|------|
 | 1 硬件检查 | 采购规格 | 全过 | | |
 | 2 单卡算力 Burn（TFLOPS） | 约 210 | ≥175 | | |
-| 3 内存↔显存 Copy（GB/s） | 约 63 | ≥45 | | |
+| 3 CPU 内存↔显存 Copy（GB/s） | 约 63 | ≥45 | | |
 | 4 卡间通信 AllReduce（BusBW GB/s） | 走 PCIe，无 NVLink | ≥5 | | |
 | 5 冒烟 0.5B | 无 | 50 步跑通 | | |
 | 6 训练吞吐 7B（TFLOP/s/GPU） | 约 210 | ≥70 | | |
@@ -621,10 +634,10 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/06_train_qwen7b.py
 
 | 现象 | 大概率原因 | 先查什么 | 回看哪节 |
 |------|-----------|---------|---------|
-| 硬件检查就不过 | 硬件没装对 | 缺卡、PCIe 降到 x8、拓扑没有 NV、有偏硬件的 Xid | 2.2、2.5、4.1 |
+| 硬件检查就不过 | 硬件没装对 | 缺卡、PCIe 降到 x8、拓扑没有 NV、有偏硬件的 Xid、不可纠正 ECC、remap failure | 2.2、2.5、4.1 |
 | 算力高，但通信低、7B 也差 | 通信是瓶颈 | 拓扑、NVLink 是否起来、P2P 是否可用 | 2.5、3.4 |
 | 算力低，其它还行 | 单卡状态不好 | 降频、功耗墙、温度、散热 | 3.1、4.1 |
-| 内存↔显存低，但 7B 还行 | 通道窄但训练在卡内 | 本机训练往往还能用，但喂数据、存 checkpoint 会慢 | 2.2、3.2 |
+| CPU 内存↔显存低，但 7B 还行 | 通道窄但训练在卡内 | 本机训练往往还能用，但喂数据、存 checkpoint 会慢 | 2.2、3.2 |
 | 0.5B 过了，7B 不过 | 小模型掩盖了问题 | 以 7B 吞吐为准，查通信 | 3.4、3.6 |
 | 报 OOM，但 `nvidia-smi` 看不到进程 | 显存被残留占着 | 先 `nvidia-smi --gpu-reset` 再重跑 | 1.1 |
 | 某一张卡明显比别的慢 | 单卡问题 | 看那张卡的温度、功耗、`dmesg` 里的 Xid | 3.1、4.1 |
@@ -642,11 +655,17 @@ A：nccl-tests 是业界通用工具，但 GitHub 上只有源码，要 `git clo
 **Q：机器连不上 HuggingFace，模块 5、6 还能跑吗？**  
 A：能。脚本内置了 Qwen2.5-0.5B 和 7B 的结构定义，拉不到权重就随机初始化。冒烟只看能否跑通，吞吐只和「参数量 + 计算量」有关，权重是不是真的训练过完全不影响这两个结论。
 
+**Q：5090 上 ECC / 退休页显示 SKIP，算不过吗？**  
+A：不算。消费卡本来就没有 ECC，字段是 N/A，脚本按 SKIP，不挡验收。A800 这类数据中心卡才会判 ECC 和 remap。
+
+**Q：`--json` 是必须的吗？**  
+A：不是。终端结论照旧看最后一行。JSON 是给要对多台机器驱动 / VBIOS / HCA 是否一致时用的，单机验收可以不写。
+
 **Q：只有 4 张卡怎么办？**  
 A：加参数就行，但要在报告里写明是 4 卡。
 
 ```bash
-NPROC=4 HWCHECK_ARGS='--expect-gpus 4' bash scripts/run_all.sh
+NPROC=4 HWCHECK_ARGS='--expect-gpus 4' bash scripts/singlenode/run_all.sh
 ```
 
 注意 AllReduce 的换算系数会跟着卡数变（`2×(n−1)/n`），脚本自动处理。
