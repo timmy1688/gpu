@@ -35,7 +35,7 @@ deploy/
 ## 1. 构建镜像
 
 ```bash
-# 在仓库根目录（scripts/ 要在构建上下文里）
+# 在仓库根目录（scripts/ 和 requirements.txt 要在构建上下文里）
 docker build -f deploy/Dockerfile -t gpu-acceptance-test:latest .
 
 # 换 NGC 基线版本

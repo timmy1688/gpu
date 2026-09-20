@@ -28,10 +28,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         kmod \
     && rm -rf /var/lib/apt/lists/*
 
-# transformers 提供 Qwen2 结构（模块 5、6）。Qwen2 支持从 4.37 起，这里留出下限。
-RUN pip install --no-cache-dir "transformers>=4.40,<5"
-
+# Python 依赖与宿主机相同，清单在仓库根目录 requirements.txt。
+# 基线镜像已带 CUDA 版 torch，这里只补 transformers / numpy。
 WORKDIR /workspace/gpu-test
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 COPY scripts/ ./scripts/
 
 # 让脚本可执行；有的从 git 拉出来会丢失 +x 位

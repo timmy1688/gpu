@@ -1,23 +1,27 @@
-# 8 卡 A800 单机算力性能测试方案
+# GPU 单机算力性能测试方案
 
 ## 这份文档是干什么的
 
-公司买了一台装了 8 张 A800 显卡的服务器（或者一台 8 张 5090 的机器），你要回答老板一个问题：
+公司买了一台装了 8 张 A800（或 8 张 5090）的服务器，你要回答老板一个问题：
 
 > **这台机器是好的吗？性能达到我们花的钱该有的水平吗？**
 
-这份文档就是一套体检流程：跑 6 个测试，每个测试出一个数字，数字和「及格线」比一下，得到 PASS 或 FAIL。
+这份文档就是一套体检流程：跑 6 个测试，每个测试出一个数字，数字和「及格线」比一下，得到 PASS 或 FAIL。主案例是 **A800** 和 **RTX 5090**，脚本自动认卡。
 
 **这套方案管什么、不管什么：**
 
-- 只测**一台机器**，不测多台机器联网跑（那是另一件事）
+- 只测**一台机器**。多机 RDMA 见《GPU多机RDMA网络性能测试方案.md》（模块 7～9）
+- AllReduce 以外的通信原语见《GPU集合通信模式说明.md》，本文不设那些及格线
+- 其它卡的纸面峰值、NVLink 口径见《常见NVIDIA显卡性能指标.md》
 - 用的模型统一是 Qwen：小的用 **Qwen2.5-0.5B**，大的用 **Qwen2.5-7B**
-- 所有代码在仓库 `scripts/` 目录，本文只讲怎么用、数字什么意思
+- 代码在 `scripts/singlenode/`，依赖清单在仓库根目录 `requirements.txt`
 
 ### 你该从哪一节看起
 
 | 你的情况 | 建议顺序 |
 |----------|---------|
+| 还没装 Python 环境 / 不知道依赖在哪 | 第 1.1 节（仓库里有 `requirements.txt`） |
+| 想先查这块卡纸面多少 | 《常见NVIDIA显卡性能指标.md》 |
 | 只想赶紧跑完、把结果交上去 | 第 1 节 → 第 5 节填表 |
 | 完全没接触过 GPU | 第 2 节（先认词）→ 第 1 节 |
 | 数字出来了，想知道及格线凭什么这么定 | 第 3 节 |
@@ -38,7 +42,7 @@
 - [4. 每个模块具体怎么用](#4-每个模块具体怎么用) —— 单个脚本的参数和输出
 - [5. 把结果填进这张表](#5-把结果填进这张表) —— 验收报告模板
 - [6. 出了问题查哪里](#6-出了问题查哪里) —— 现象对照排查表
-- [附：常见问题](#附常见问题)
+- [附：常见问题（面试高频）](#附常见问题面试高频)
 
 ---
 
@@ -49,17 +53,75 @@
 | 要求 | 说明 |
 |------|------|
 | 独占整机 | 别人在上面跑任务会让你的数字变低，测出来不算数 |
-| CUDA 12.x 以上、PyTorch 2.x | 装好 `transformers` |
-| 显存是空的 | 跑之前先看一眼，见下面 |
+| NVIDIA 驱动 | `nvidia-smi` 能列出全部卡。模块 1 只靠它，不需要 PyTorch |
+| Python 环境 | 依赖清单在仓库根目录：`requirements.txt`、`environment.yml`。按下面装，**不要照抄某台机器的 conda 路径** |
+| 显存是空的 | 跑之前先看一眼，见本节最后 |
 
-**第一步，进到 Python 环境。** 如果机器上没有 `conda` 命令，先加载再激活：
+**依赖分两层，别混。**
+
+| 层 | 是什么 | 谁用 | 装哪里 |
+|----|--------|------|--------|
+| 系统 | NVIDIA 驱动 | 模块 1（只要 `nvidia-smi`） | 操作系统 |
+| Python | **CUDA 版** PyTorch；模块 5、6 还要 `transformers`、`numpy` | 模块 2～6 | conda 环境 |
+
+多机的 `perftest`、模块 9 的环境，见《GPU多机RDMA网络性能测试方案.md》第 1.1 节，和这里同一套 `gpu-perf`。
+
+权重**不是必下的**：模块 5、6 找不到本地 Qwen 权重会用内置结构随机初始化，冒烟和吞吐公式仍然成立。
+
+**第一步：装 Python 环境。** 推荐一条命令（没有 conda 时加 `--install-miniforge`，默认装到 `$HOME/miniforge3`）：
 
 ```bash
-source /workspace/miniforge3/etc/profile.d/conda.sh
+# 在仓库根目录
+bash scripts/setup_env.sh
+# 机器上还没有 conda：
+bash scripts/setup_env.sh --install-miniforge
+```
+
+它会：找到或安装 conda → 创建名为 `gpu-perf` 的环境 → **按卡型**装 CUDA 版 `torch`（5090 用 cu128，A800 用 cu124）→ `pip install -r requirements.txt` → 自检。
+
+脚本结束后环境不会留在当前 shell，按它打印的命令激活：
+
+```bash
+source "$HOME/miniforge3/etc/profile.d/conda.sh"   # 路径以脚本打印的为准
 conda activate gpu-perf
 ```
 
-**第二步，确认显存是空的。** 这一步**一定**要做：
+`/workspace/miniforge3` 只是某台机器上别人装过的位置，**不是本仓库的约定**。你的 conda 在哪，就 `source` 哪。
+
+**自己手装也可以**，顺序不要反：
+
+```bash
+# 1. 没有 conda 就先装 Miniforge（目录自定）
+curl -fsSL -o /tmp/Miniforge3.sh \
+  https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+bash /tmp/Miniforge3.sh -b -p "$HOME/miniforge3"
+source "$HOME/miniforge3/etc/profile.d/conda.sh"
+
+# 2. 建环境（或：conda env create -f environment.yml）
+conda create -n gpu-perf python=3.11 pip -y
+conda activate gpu-perf
+
+# 3. 按卡装 CUDA 版 torch，不要 pip install torch 裸装
+#    A800 / A100：
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+#    RTX 5090（Blackwell / sm_120，必须 cu128，否则会报架构不支持）：
+# pip install torch --index-url https://download.pytorch.org/whl/cu128
+
+# 4. 本仓库其余 Python 包
+pip install -r requirements.txt
+```
+
+`requirements.txt` 里**故意没有** `torch`。PyPI 默认轮子经常是 CPU 版或旧 CUDA，5090 会直接不能用。
+
+**第二步：确认环境是对的。** 必须同时满足「能 import」和「看见 GPU」：
+
+```bash
+python -c "import torch,transformers,numpy; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+应打印类似 `2.x.x+cu12x True NVIDIA A800-SXM4-80GB`。`False`、报 `No module named torch`、或卡名出不来，先回头把第一步跑完，不要直接测。
+
+**第三步，确认显存是空的。** 这一步**一定**要做：
 
 ```bash
 nvidia-smi
@@ -74,6 +136,8 @@ nvidia-smi --gpu-reset
 > 重置会打断正在用这些卡的任务，确认没人在用再执行。
 
 ### 1.2 六个测试，按顺序跑
+
+先确认 1.1 的环境已激活：`which python3` 和 `which torchrun` 应在 conda 环境里，不要落到 `/usr/bin/python3`。
 
 **顺序很重要**：前面的不过，后面的数字没有意义。比如硬件检查发现只认到 6 张卡，那后面测出来的「8 卡通信带宽」根本不成立。
 
@@ -104,7 +168,7 @@ bash scripts/singlenode/run_all.sh
 # 只有 4 张卡
 NPROC=4 HWCHECK_ARGS='--expect-gpus 4' bash scripts/singlenode/run_all.sh
 
-# 5090（显存小，序列长度调短）
+# 5090 默认 SEQ=1024；8 卡 7B 若 OOM 再降
 SEQ=512 bash scripts/singlenode/run_all.sh
 ```
 
@@ -127,10 +191,10 @@ torchrun --standalone --nproc_per_node=8 scripts/singlenode/05_smoke_qwen.py
 
 **坑 2：看到 `UserWarning` 不是报错**
 
-比如 `Failed to initialize NumPy` 这种，是提醒，不影响结果。想让它安静就装一下：
+比如 `Failed to initialize NumPy` 这种，是提醒，不影响结果。按 1.1 装过 `requirements.txt` 就不会再出现。没装的话：
 
 ```bash
-pip install numpy
+pip install -r requirements.txt
 ```
 
 真正的失败会明确打印 `FAIL`，或者出现 `Traceback` + `Error`。
@@ -152,12 +216,7 @@ CPU 内存  ----- PCIe ----->  GPU 显存  ----- NVLink ----->  另一张 GPU �
          模块 3 Copy 测这条              模块 4 AllReduce 测这条
 ```
 
-打个比方：
-
-- **PCIe** 像是仓库（CPU 内存）到车间（GPU）的那条运货通道，所有原材料都从这里进去
-- **NVLink** 像是车间和车间之间的专用传送带，8 个车间要互相同步半成品时走这条
-
-一句话记住：**PCIe = 卡和主机说话；NVLink = 卡和卡说话。**
+一句话：**PCIe 是卡和主机（以及没 NVLink 时的卡间）的通道；NVLink 是数据中心卡之间的专用高速互联。** 5090 没有 NVLink，模块 4 只能走 PCIe。
 
 ### 2.2 PCIe
 
@@ -165,10 +224,10 @@ CPU 内存  ----- PCIe ----->  GPU 显存  ----- NVLink ----->  另一张 GPU �
 
 需要理解两个参数：
 
-| 参数 | 什么意思 | 打比方 |
-|------|----------|--------|
-| **lane（条 / 通道）** | 并行的线有几根，写成 x1 / x8 / **x16** | 马路有几个车道 |
-| **Gen（代数）** | 第几代技术，越新越快 | 每个车道的限速 |
+| 参数 | 什么意思 |
+|------|----------|
+| **lane（条 / 通道）** | 并行有几条物理通道，写成 x1 / x8 / **x16** |
+| **Gen（代数）** | 第几代。代数越高，每条 lane 单向带宽越大 |
 
 `Gen4 = PCIe 4.0`，`Gen5 = PCIe 5.0`，只是叫法不同。
 
@@ -230,7 +289,8 @@ CPU 内存  ----- PCIe ----->  GPU 显存  ----- NVLink ----->  另一张 GPU �
 | **GB/s** | 每秒搬多少 GB 数据，衡量带宽。数字越大越能搬 |
 | **BF16** | 一种 16 位小数格式，训练常用。比 32 位省显存、算得快 |
 | **AllReduce** | 每张卡各有一份数据，加总后再发回每张卡（训练里同步梯度就是这个） |
-| **BusBW** | AllReduce 换算后的有效带宽，用来和 NVLink / PCIe 的规格比 |
+| **AlgBW** | Algorithm Bandwidth：你交进去的那份数据 ÷ 耗时。应用视角，没把 AllReduce 多搬的那一截算进去 |
+| **BusBW** | Bus Bandwidth，总线带宽：每张 GPU **单向往外推**跑了多满（GB/s）。不是 8 卡加总，也不是规格书双向 400。由 AlgBW 乘 `2(n−1)/n` 得到。验收看这个。详见 3.4 |
 | **OOM** | Out Of Memory，显存不够了 |
 | **Xid** | 驱动记在系统日志里的 GPU 错误编号。31 多半是程序自己踩了内存；48 / 79 等更可能是硬件问题 |
 | **P2P** | Peer to Peer，GPU 直接互访对方显存。消费级主板常不支持，显示为 **CNS**（Chipset Not Supported） |
@@ -271,7 +331,7 @@ A800 先记住三个理想值：算力 **312 TFLOPS**、PCIe 单向约 **32 GB/s
 | 1 硬件检查 | 无，对的是采购规格 | 检查项全过 | `nvidia-smi` 读数 | 3.5 |
 | 2 Burn | 312 TFLOPS（规格书 BF16 稠密峰值） | ≥260 TFLOPS（峰值的 83%） | `2×M×N×K ÷ 秒 ÷ 1e12` | 3.1 |
 | 3 Copy | 约 32 GB/s（16 lane × 2 GB/s，PCIe 4.0） | ≥20 GB/s（理论值的 63%） | `1GB ÷ 秒`，两个方向各算 | 3.2 |
-| 4 AllReduce | 单向 200 GB/s（8 条 × 25 GB/s；双向合计 400，**不能拿来比**） | ≥130 GB/s（单向 200 的 65%；实测健康值 150～160） | `AlgBW × 2(n−1)/n` | 3.3、3.4 |
+| 4 AllReduce | **每张卡**单向 200 GB/s（该卡 8 条 × 25；规格书双向 400 **不能拿来比**）。不是整机 8 卡加总 | ≥130 GB/s（单卡单向 200 的 65%；实测健康值 150～160） | `AlgBW × 2(n−1)/n` | 3.3、3.4 |
 | 5 冒烟 | 无 | 50 步跑完即可 | 看 50 步能否跑完 | 3.5 |
 | 6 吞吐 7B | 312 TFLOPS（同卡峰值） | ≥100 TFLOP/s/GPU（峰值的 32%，即 MFU） | `6N × tokens/s ÷ 卡数 ÷ 1e12` | 3.6 |
 
@@ -284,7 +344,7 @@ A800 先记住三个理想值：算力 **312 TFLOPS**、PCIe 单向约 **32 GB/s
 | 3 Copy | 约 63 GB/s（16 lane × 4 GB/s，PCIe 5.0） | ≥45 GB/s（理论值的 71%） | `1GB ÷ 秒`，两个方向各算 | 3.2 |
 | 4 AllReduce | 没有 NVLink 只能走 PCIe，给不出理论值 | ≥5 GB/s（实测健康区间 5～15 的下限） | `AlgBW × 2(n−1)/n` | 3.3、3.4 |
 | 5 冒烟 | 无 | 50 步跑完即可 | 看 50 步能否跑完 | 3.5 |
-| 6 吞吐 7B | 约 210 TFLOPS（同卡峰值） | ≥70 TFLOP/s/GPU（峰值的 33%，即 MFU） | `6N × tokens/s ÷ 卡数 ÷ 1e12` | 3.6 |
+| 6 吞吐 7B | 约 210 TFLOPS（同卡峰值） | ≥70 TFLOP/s/GPU（峰值约 33%，和 A800 一样取约三成 MFU） | `6N × tokens/s ÷ 卡数 ÷ 1e12` | 3.6 |
 
 下面逐个说清楚每个数字的来历。
 
@@ -305,7 +365,7 @@ A800 先记住三个理想值：算力 **312 TFLOPS**、PCIe 单向约 **32 GB/s
 
 ### 3.2 CPU 内存↔显存带宽：32 是怎么算出来的
 
-模块 3 测的就是第 2.1 节那条「仓库到车间」的路：**主机上的 CPU 内存**（Host）和 **GPU 显存**（Device）之间走 PCIe 拷贝。不是 GPU 片内，也不是卡和卡之间。
+模块 3 测的就是第 2.1 节那条 Host↔Device 的路：**主机上的 CPU 内存**（Host）和 **GPU 显存**（Device）之间走 PCIe 拷贝。不是 GPU 片内，也不是卡和卡之间。
 
 这个数不是抄规格书，是自己按 PCIe 规格推的。A800 的主机接口是 **PCIe 4.0 × 16 lane**，PCIe 4.0 每条 lane 单向约 2 GB/s：
 
@@ -329,7 +389,10 @@ A800 先记住三个理想值：算力 **312 TFLOPS**、PCIe 单向约 **32 GB/s
 
 ### 3.3 NVLink：400 是怎么拼出来的
 
-400 说的是**一张卡对外所有 NVLink 加起来的双向带宽**，不是某两张卡之间的速度。
+**先说清楚：200 / 400 都是一张卡的数，不是一台机器的数。**  
+8 张 A800 不会把单向加成 1600；模块 4 的 BusBW 也是「每张卡对外推数据有多快」，对照的就是**单卡**那 200。
+
+400 说的是**一张卡对外所有 NVLink 加起来的双向带宽**，不是某两张卡之间的速度，更不是整机 8 卡合计。
 
 ```
 每条 NVLink 3.0：出 25 + 进 25 = 双向 50 GB/s
@@ -349,56 +412,130 @@ A800 是 A100 的「减配版」（出口管制原因砍掉了 4 条链路），
 
 判断 NVLink 在不在，就看 `nvidia-smi topo -m` 里有没有 **NV**。不要去数 `nvidia-smi nvlink -s` 输出里的 `Active`，新驱动经常不打印这个词，容易误判。
 
-### 3.4 AllReduce：BusBW 和 130 是怎么来的
+### 3.4 AllReduce：BusBW 是什么，130 怎么来的
 
-这一项最容易算错，因为**不能直接拿「每秒搬了多少数据」去和 400 比**。
+**BusBW 是什么（先给定义）。**
 
-原因：AllReduce 要「先把 8 张卡的数据加总，再把结果发回 8 张卡」。你交出去 1GB，链路上实际来回跑的数据远超 1GB。所以 NCCL 定了一个统一口径，叫 **BusBW**：
+**BusBW（Bus Bandwidth，总线带宽）** 是 NCCL 报出来的带宽，含义只有一句：
 
-```
-AlgBW（算法带宽）= 数据量 ÷ 一次平均秒数
-BusBW（总线带宽）= AlgBW × 2 × (卡数 − 1) ÷ 卡数
+> 每一张 GPU，从自己的互联出口（NVLink，没 NVLink 就走 PCIe）**单向往外推数据**，实际跑到了多少 GB/s。
 
-8 卡时系数是 2 × 7 ÷ 8 = 1.75
-```
+它回答的是「总线有多满」，不是「我这份梯度多久同步完」。三个听错的点先钉死：
 
-有了 BusBW，才能和硬件规格对比。
+| BusBW 是 | BusBW 不是 |
+|----------|------------|
+| **每张卡**一个数 | 不是 8 张卡流量加总 |
+| 只数「出」这一侧（单向） | 不是规格书里进出相加的双向 400 |
+| 已经把 AllReduce 多搬的数据折进去了 | 不是「1GB ÷ 时间」那个生数 |
 
-**但要和「哪个」规格比？这是最容易掉进去的坑。**
-
-3.3 里算出的 400 是**双向合计**，而 BusBW 是**单向**口径。为什么是单向，看三张图。
-
-**① 8 张卡连成一个环，数据朝一个方向转圈**
+和它成对出现的是 **AlgBW（Algorithm Bandwidth，算法带宽）**：
 
 ```
-    GPU0 --> GPU1 --> GPU2 --> GPU3
-     ^                          |
-     |                          v
-    GPU7 <-- GPU6 <-- GPU5 <-- GPU4
+AlgBW  = 每卡交进去的数据量 ÷ 一次平均秒数     ← 应用视角：这份 1GB 多久做完
+BusBW  = AlgBW × 2 × (卡数 − 1) ÷ 卡数        ← 总线视角：每卡单向出口跑多满
 ```
 
-箭头是数据流向：`0→1→2→3→4→5→6→7→0`，首尾相接。每张卡只往**右邻居**发，只从**左邻居**收。
-
-**② 盯住中间一张卡：同一瞬间，它既在发也在收**
+为什么要乘系数：AllReduce 不是「发出 1GB 就结束」。要先把各卡的数加总，再把结果发回每一张卡，链路上实际跑的比「这一份」多（8 卡大约是 1.75 倍）。AlgBW 不管多搬了多少，会系统性偏低，**不能直接拿去和 NVLink 标称比**。NCCL 官方口径是乘 `2(n−1)/n`，折成 BusBW，再和单卡单向出口比。
 
 ```
-    ... --> [GPU2] --> [GPU3] --> [GPU4] --> ...
-                    ^          |
-                  recv       send
-              (从左边收)   (往右边发)  <-- 同一瞬间，并行发生
+8 卡：系数 = 2 × 7 ÷ 8 = 1.75
+例：每卡 1GB、用了 10ms → AlgBW = 100 GB/s → BusBW = 175 GB/s
 ```
 
-GPU3 不是「先收完再发」，而是一边从 GPU2 收、一边往 GPU4 发，两件事同时进行。8 张卡都在这么干。
-
-**③ 发和收不抢带宽，因为出口和入口是两套独立的线**
+**系数 1.75 从环上数一遍。** 每张卡手里一份大小 S 的数据（脚本里 1GB）。环形 AllReduce = ReduceScatter + AllGather，各走 `n−1` 步；每一步每张卡只把手里的 `1/n` 发给右手：
 
 ```
-                +-------------+
-     recv 200 ->|    GPU3     |-> send 200
-                +-------------+
+每张卡发出去的总量 = 2 × (n − 1) × (S / n) = 2S(n − 1)/n
+8 卡：2 × 7 × (1/8) S = 1.75 S
+```
 
-     规格书的 400 GB/s = 入口 200 + 出口 200，把两侧加在了一起
-     BusBW 只数 send 这一侧  ==>  天花板是 200，不是 400
+AlgBW 的分子是 S（你交进去的那份），不管链路上多搬了 1.75 倍，所以会系统性偏低。BusBW 把这 1.75 折回去，才是每张卡单向出口的真实速率。
+
+验收看 **BusBW**。A800 对照单卡 NVLink 单向 **200 GB/s**，及格线 130。
+
+面试可以这样说：*AlgBW is application throughput; BusBW is the per-GPU unidirectional bus throughput after correcting for AllReduce traffic. We compare BusBW to NVLink spec, not AlgBW.*
+
+下面解释为什么对 200 不对 400、为什么对单卡不对整机。
+
+**为什么对照的是单卡 200，不是整机 8×200？**
+
+测的时候确实是 8 张卡一起跑，但 BusBW 这个数**已经折算成「每张卡对外推数据有多快」**了，单位和「一张卡的 NVLink 出口」相同。
+
+环上每张卡同一时刻只通过**自己那几条线**在发、在收。GPU3 用的是 GPU3 的 NVLink，用不了 GPU0 的。8 张卡是 8 个并列的出口，不会合成一条 1600 GB/s 的管子。
+
+所以：
+
+| 拿来比 | 对不对 | 原因 |
+|--------|--------|------|
+| 单卡单向 200 GB/s | 对 | 和 BusBW 同一口径：一张卡的出口 |
+| 单卡双向 400 | 错 | 把进和出加了两遍，见下面三张图 |
+| 整机 8×200 = 1600 | 错 | BusBW 不是 8 张卡的流量总和，已经是「每卡」 |
+
+可以想成：测出「每辆车时速 100」，就和「一辆车的设计时速」比；不要去和「车队 8 辆 × 100 = 800」比。
+
+**但要和「单向还是双向」比？这是第二个坑。**
+
+3.3 里算出的 400 是**双向合计**，而 BusBW 是**单向**口径。为什么是单向，看这个环怎么转。
+
+**环形可以想成 8 个人围坐传纸条：只递给右手，只接左手，顺时针转。**
+
+```
+                    GPU0
+                   /    \
+                 /        \
+             GPU7          GPU1
+               |            |
+               |            |
+             GPU6          GPU2
+               |            |
+               |            |
+             GPU5          GPU3
+                 \        /
+                   \    /
+                    GPU4
+
+  永远顺时针一圈：  0 → 1 → 2 → 3 → 4 → 5 → 6 → 7 → 0
+  每张卡的「右手」= 下一个编号（7 的右手是 0）
+  每张卡的「左手」= 上一个编号
+```
+
+**同一拍，8 张卡同时动手，不是轮流。** 每一条边上同时飞着一份数据：
+
+```
+   GPU0 =====> GPU1 =====> GPU2 =====> GPU3
+     ^                                   |
+     |                                   v
+   GPU7 <===== GPU6 <===== GPU5 <===== GPU4
+
+   =====>  表示这一拍正在拷的那一块数据
+```
+
+**盯住任意一张，比如 GPU3：左手在收、右手在发，同一瞬间发生。**
+
+```
+     GPU2                      GPU3                      GPU4
+   +------+                 +------+                 +------+
+   |      | --收(左手)-->   |      | --发(右手)-->   |      |
+   |      |   最多 200      |      |   最多 200      |      |
+   +------+   GB/s          +------+   GB/s          +------+
+                ^                          |
+                |                          |
+           走「进来」的线              走「出去」的线
+           （别人的 NVLink 出口）     （GPU3 自己的 NVLink 出口）
+```
+
+GPU3 **不是**「先收完再发」，而是一边从 GPU2 收、一边往 GPU4 发。8 张卡每一张都在这么干。
+
+发和收不抢带宽：出口、入口是两套独立的线，可以同时跑满。
+
+```
+                    +------------------+
+     进来 200 GB/s  |      GPU3        |  出去 200 GB/s
+     (recv)      -->|                  |--> (send)     ← BusBW 只数这一侧
+                    +------------------+
+
+     规格书的 400 = 进来 200 + 出去 200，把两侧加在了一起
+     所以天花板是 200，不是 400
 ```
 
 **「一条链路双向 50」和「一张卡出 200 进 200」说的是同一件事，只是切法不同：**
@@ -414,12 +551,12 @@ NVLink 是全双工的，「出」和「进」是两套独立的线，可以同�
 
 **那为什么 BusBW 只数一侧？** 因为每张卡发出去的 1GB，必然就是它右邻居收到的那 1GB。全场「收」的总量恒等于「发」的总量，两侧都算等于把同一份数据数了两遍。只数一侧，得到的才是「每张卡对外推数据的真实速率」。
 
-所以能和 BusBW 对照的天花板是单向的 **200 GB/s**（8 条 × 单向 25），不是 400。口径统一之后，数字就顺了：
+所以能和 BusBW 对照的天花板是**每张卡**单向的 **200 GB/s**（该卡 8 条 × 单向 25），不是 400，也不是整机加总。口径统一之后，数字就顺了：
 
 ```
-单向天花板              8 条 × 25 GB/s = 200 GB/s
+单卡单向天花板          该卡 8 条 × 25 GB/s = 200 GB/s
 扣掉约 20% 协议开销     200 × 0.8 ≈ 160 GB/s   ← 实测健康值 150～160 就是这么来的
-及格线再留一档余量      130 GB/s               ← 单向 200 的 65%
+及格线再留一档余量      130 GB/s               ← 单卡单向 200 的 65%
 ```
 
 所以 150～160 **不是**「只跑到理论值的四成」，而是已经跑到可比上限的 75～80%，属于教科书级的健康水平。拿 400 当分母算出来的「38%」是个错觉，分母就用错了。
@@ -427,6 +564,8 @@ NVLink 是全双工的，「出」和「进」是两套独立的线，可以同�
 NCCL 官方也是这个口径：在标称「单向 300 / 双向 600」的 A100 机器上，实测 AllReduce 约 240 GB/s，该对照的是 300（约 80%），而不是 600（那会得出 40%，让人误以为机器有病）。
 
 **一句话：BusBW 对单向规格，别对双向规格。** 如果只测到几十 GB/s，那才是真有问题，基本可以断定没走 NVLink，回去看拓扑。
+
+AllReduce 只是集合通信的一种。ReduceScatter、AllGather、All-to-All 以及它们在 DP / TP / PP / MoE 里怎么用，见《GPU集合通信模式说明.md》。
 
 **5090 是完全另一把尺子**。它没有 NVLink，而且很多消费级主板连 GPU 直连（P2P）都不支持：
 
@@ -474,7 +613,7 @@ nvidia-smi topo -p2p r
 SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwen7b.py
 ```
 
-5090（32G 显存）建议 512 或 1024，A800（80G）可以用 2048。**改了要在报告里写明**，否则数字之间没法比。
+脚本默认 `SEQ=1024`。5090（32G）8 卡 7B 若 OOM 再降到 512；A800（80G）可以试 2048。**改了要在报告里写明**，否则数字之间没法比。
 
 ---
 
@@ -482,7 +621,7 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwe
 
 ### 4.1 硬件检查 · `01_hwcheck.py`
 
-检查这些项，默认按 A800 的规格量，也会自动认出 5090。主案例就是这两种卡。
+检查这些项。脚本自动认卡，主案例就是 A800 和 5090。认不出来时用 `--profile`。
 
 | 检查项 | A800 | 5090 | 判定 |
 |--------|------|------|------|
@@ -611,7 +750,7 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwe
 | 1 硬件检查 | 采购规格 | 全过 | | |
 | 2 单卡算力 Burn（TFLOPS） | 312 | ≥260 | | |
 | 3 CPU 内存↔显存 Copy（GB/s） | 约 32 | ≥20 | | |
-| 4 卡间通信 AllReduce（BusBW GB/s） | NVLink 单向 200（双向 400） | ≥130 | | |
+| 4 卡间通信 AllReduce（BusBW GB/s） | **每张卡** NVLink 单向 200（该卡双向 400，不能拿来比） | ≥130 | | |
 | 5 冒烟 0.5B | 无 | 50 步跑通 | | |
 | 6 训练吞吐 7B（TFLOP/s/GPU） | 312 | ≥100 | | |
 
@@ -640,35 +779,39 @@ SEQ=512 torchrun --standalone --nproc_per_node=8 scripts/singlenode/06_train_qwe
 | CPU 内存↔显存低，但 7B 还行 | 通道窄但训练在卡内 | 本机训练往往还能用，但喂数据、存 checkpoint 会慢 | 2.2、3.2 |
 | 0.5B 过了，7B 不过 | 小模型掩盖了问题 | 以 7B 吞吐为准，查通信 | 3.4、3.6 |
 | 报 OOM，但 `nvidia-smi` 看不到进程 | 显存被残留占着 | 先 `nvidia-smi --gpu-reset` 再重跑 | 1.1 |
+| `No module named torch` / `cuda.is_available() is False` | 没进环境，或装成了 CPU / 错 CUDA 轮子 | `conda activate gpu-perf`，按 1.1 重装 torch，不要 `pip install torch` 裸装 | 1.1 |
 | 某一张卡明显比别的慢 | 单卡问题 | 看那张卡的温度、功耗、`dmesg` 里的 Xid | 3.1、4.1 |
 
 ---
 
-## 附：常见问题
+## 附：常见问题（面试高频）
 
-**Q：`nvidia-smi` 显示 GPU-Util 100%，是不是说明算力打满了？**  
-A：不是。GPU-Util 只表示「有 kernel 在执行」，哪怕只用了 5% 的计算单元也会显示 100%。真正衡量算力要看模块 2 和模块 6 的 TFLOPS。
+**Q：`nvidia-smi` 里 GPU-Util 100%，算力是不是打满了？**  
+A：不是。Util 只表示有 kernel 在跑，占用 5% 计算单元也会显示 100%。算力看 GEMM / 训练的 TFLOPS，通信看 BusBW。
 
-**Q：为什么不用 nccl-tests 测通信？**  
-A：nccl-tests 是业界通用工具，但 GitHub 上只有源码，要 `git clone` 加 `make` 编译，还要配 CUDA / NCCL 头文件路径，环境里缺 `git` 或缺头文件就卡住。本方案的 `04_allreduce.py` 用已经装好的 PyTorch/NCCL 直接测，口径一样（都是 BusBW），不用编译。如果你的环境本来就有 nccl-tests，用它出报告也没问题。
+**Q：AlgBW 和 BusBW 有什么区别？验收看哪个？**  
+A：AlgBW = 每卡数据量 ÷ 耗时，是应用视角。AllReduce 链路上实际多搬了约 `2(n−1)/n` 倍（8 卡是 1.75），所以 AlgBW 不能直接和 NVLink 标称比。BusBW = AlgBW × 该系数，折成每张卡单向出口吞吐。**验收和规格对比一律看 BusBW。**
 
-**Q：机器连不上 HuggingFace，模块 5、6 还能跑吗？**  
-A：能。脚本内置了 Qwen2.5-0.5B 和 7B 的结构定义，拉不到权重就随机初始化。冒烟只看能否跑通，吞吐只和「参数量 + 计算量」有关，权重是不是真的训练过完全不影响这两个结论。
+**Q：为什么和 200 GB/s 比，不和规格书 400 比？**  
+A：400 是单卡进出相加（双向）。NVLink 全双工，出和进各 200、互不占用。BusBW 只数「出」这一侧，对 200。对 400 会算出假的「只有四成」。
 
-**Q：5090 上 ECC / 退休页显示 SKIP，算不过吗？**  
-A：不算。消费卡本来就没有 ECC，字段是 N/A，脚本按 SKIP，不挡验收。A800 这类数据中心卡才会判 ECC 和 remap。
+**Q：为什么和单卡比，不和整机 8×200 比？**  
+A：BusBW 已经是「每卡出口」口径。环上每张卡只用自己的 NVLink，8 张卡是 8 条并行出口，不会合成一条 1600 的管子。
 
-**Q：`--json` 是必须的吗？**  
-A：不是。终端结论照旧看最后一行。JSON 是给要对多台机器驱动 / VBIOS / HCA 是否一致时用的，单机验收可以不写。
+**Q：MFU 是什么？训练为什么到不了 GEMM 的八成？**  
+A：MFU = 训练实测 TFLOP/s/GPU ÷ 卡的峰值。GEMM 能到峰值八成；真训练还要通信、优化器、框架开销，30%～40%（A800 及格 100/312）算健康。公式是 `6 × 参数量 × tokens/s ÷ 卡数`。
 
-**Q：只有 4 张卡怎么办？**  
-A：加参数就行，但要在报告里写明是 4 卡。
+**Q：A800 和 5090 的 AllReduce 及格线为什么差这么多（130 vs 5）？**  
+A：A800 卡间走 NVLink（单卡单向 200）。5090 没有 NVLink，很多主板还没有 GPU P2P，AllReduce 要绕 CPU 内存和 PCIe，只能到个位数。不是 5090 算力差，是互联形态不同。
 
-```bash
-NPROC=4 HWCHECK_ARGS='--expect-gpus 4' bash scripts/singlenode/run_all.sh
-```
+**Q：H2D 和 AllReduce 测的是同一条路吗？**  
+A：不是。H2D/D2H 是 CPU 内存 ↔ 显存，走 PCIe。AllReduce 在 A800 上走 NVLink（卡↔卡），在 5090 上才被迫走 PCIe。
 
-注意 AllReduce 的换算系数会跟着卡数变（`2×(n−1)/n`），脚本自动处理。
+**Q：NVLink、PCIe、P2P 面试怎么一句话区分？**  
+A：PCIe 是 GPU 和主机（以及没 NVLink 时的卡间）的通道。NVLink 是数据中心卡之间的专用高速互联。P2P 是 GPU 能否直接访问另一张卡的显存；消费级主板常是 CNS（不支持），数据必须绕 CPU。
 
-**Q：测出来的数字比及格线高很多，正常吗？**  
-A：正常，说明机器状态好。及格线是留了余量的下限，不是目标值。
+**Q：NCCL 是什么？和 MPI 什么关系？**  
+A：NCCL 是 NVIDIA 的 GPU 集合通信库，AllReduce / AllGather 等原语走 NVLink 或 RDMA。MPI 是更通用的进程通信框架。PyTorch 分布式常见组合：进程组用 MPI / gloo / NCCL 当 backend，GPU 张量通信走 NCCL。
+
+**Q：怎么判断 AllReduce 真的走了 NVLink？**  
+A：看 `nvidia-smi topo -m` 卡间是不是 NV#。再看 BusBW：A800 健康在 150～160 GB/s；只有几十 GB/s 基本是掉到 PCIe 了。NCCL 日志里会打 `NVLS` / `RING` 和通道，不应只有 `PIX` / `SYS`。

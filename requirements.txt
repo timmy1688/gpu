@@ -1,0 +1,19 @@
+# 本仓库 Python 依赖（不含 PyTorch）。
+#
+# torch 必须按卡型从 pytorch.org 装 CUDA 轮子，不能 `pip install torch` 裸装
+#（PyPI 默认轮子经常对不上 GPU）。装法见：
+#   《GPU单机算力性能测试方案.md》第 1.1 节
+#   或直接跑：bash scripts/setup_env.sh
+#
+# 模块对照：
+#   1        只需 nvidia-smi，无 Python 包
+#   2、3、4  torch（CUDA 版）
+#   5、6     torch + transformers
+#   7、8     标准库 + 系统包 perftest（见多机文档）
+#   9        torch（CUDA 版）
+#
+# 用法（已激活环境后）：
+#   pip install -r requirements.txt
+
+transformers>=4.40,<5
+numpy>=1.24

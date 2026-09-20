@@ -64,9 +64,10 @@ try:
     import torch.distributed as dist  # noqa: E402
 except ImportError:
     print_box("依赖缺失", [
-        "导入 torch 失败。多机测试要在装了 PyTorch 的环境里跑：",
-        "  source /workspace/miniforge3/etc/profile.d/conda.sh",
-        "  conda activate gpu-perf",
+        "导入 torch 失败。按《GPU单机算力性能测试方案.md》第 1.1 节装环境：",
+        "  bash scripts/setup_env.sh",
+        "  conda activate gpu-perf    # 环境名以你创建的为准",
+        "依赖清单在仓库根目录 requirements.txt（torch 须按卡型单独装）",
     ], WIDTH)
     raise SystemExit(1)
 NBYTES = 1 << 30  # 每卡 1GiB
